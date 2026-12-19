@@ -1,6 +1,7 @@
 package com.agentschat.app.mcp
 
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
@@ -27,9 +28,10 @@ data class ToolInfo(val name: String, val description: String)
 /**
  * Very small MCP client: JSON-RPC 2.0 over streamable HTTP POST.
  *
- * Supports servers that answer with `application/json` and servers that answer
- * with `text/event-stream` (the response is the last JSON-RPC object carrying
- * a `result` or an `error`).
+ * - answers of type `application/json` and `text/event-stream` are both accepted
+ *   (the response is the last JSON-RPC object carrying a `result` or an `error`)
+ * - `initialize` runs once per endpoint before any other call, and the
+ *   `Mcp-Session-Id` the server returns is sent back with every later request
  *
  * The bearer token is never logged and never included in an error message.
  */
@@ -41,6 +43,9 @@ class McpClient(private val timeoutSeconds: Long = 90L) {
     }
 
     private val ids = AtomicLong(1L)
+
+    /** endpoint -> session id (empty string when the server keeps no session) */
+    private val sessions = ConcurrentHashMap<String, String>()
 
     private val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -65,6 +70,7 @@ class McpClient(private val timeoutSeconds: Long = 90L) {
     }
 
     suspend fun listTools(endpointUrl: String, bearerToken: String): List<ToolInfo> {
+        ensureInitialized(endpointUrl, bearerToken)
         val result = rpc(endpointUrl, bearerToken, "tools/list", null)
         val tools = result["tools"] as? JsonArray ?: return emptyList()
         return tools.mapNotNull { item ->
@@ -84,12 +90,37 @@ class McpClient(private val timeoutSeconds: Long = 90L) {
         if (toolName.isBlank()) {
             throw McpException("مفيش أداة مختارة للوكيل ده. اختارها من الإعدادات.")
         }
+        ensureInitialized(endpointUrl, bearerToken)
         val params = buildJsonObject {
             put("name", toolName)
             put("arguments", parseArguments(argumentsJson))
         }
         val result = rpc(endpointUrl, bearerToken, "tools/call", params)
         return readToolText(result)
+    }
+
+    /** Drops the stored session, so the next call does a fresh `initialize`. */
+    fun forgetSession(endpointUrl: String) {
+        sessions.remove(endpointUrl.trim())
+    }
+
+    // ----------------------------------------------------------------- session
+
+    private suspend fun ensureInitialized(endpointUrl: String, bearerToken: String) {
+        val key = endpointUrl.trim()
+        if (key.isEmpty()) {
+            throw McpException("الوكيل ده مالوش رابط خادم. ضيفه من الإعدادات.")
+        }
+        if (sessions.containsKey(key)) return
+        try {
+            initialize(key, bearerToken)
+            // Servers that keep no session never send the header; remember that
+            // anyway so we do not run initialize before every single message.
+            sessions.putIfAbsent(key, NO_SESSION)
+        } catch (e: McpException) {
+            // A server without initialize support still answers the real call,
+            // and a real problem (bad token, wrong URL) is reported by that call.
+        }
     }
 
     // ---------------------------------------------------------------- transport
@@ -134,15 +165,20 @@ class McpClient(private val timeoutSeconds: Long = 90L) {
             .apply {
                 val token = bearerToken.trim()
                 if (token.isNotEmpty()) header("Authorization", "Bearer $token")
+                val session = sessions[url]
+                if (!session.isNullOrEmpty()) header(SESSION_HEADER, session)
             }
             .build()
     }
 
     private fun execute(endpointUrl: String, bearerToken: String, body: String): JsonObject {
-        val request = buildRequest(endpointUrl, bearerToken, body)
-        val call = http.newCall(request)
+        val key = endpointUrl.trim()
+        val request = buildRequest(key, bearerToken, body)
         return try {
-            call.execute().use { response ->
+            http.newCall(request).execute().use { response ->
+                val sessionId = response.header(SESSION_HEADER)
+                if (!sessionId.isNullOrBlank()) sessions[key] = sessionId
+
                 val contentType = response.header("Content-Type").orEmpty()
                 val isEventStream = contentType.contains("text/event-stream", ignoreCase = true)
                 val raw = try {
@@ -262,6 +298,8 @@ class McpClient(private val timeoutSeconds: Long = 90L) {
 
     companion object {
         const val PROTOCOL_VERSION = "2024-11-05"
+        const val SESSION_HEADER = "Mcp-Session-Id"
+        private const val NO_SESSION = ""
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }
